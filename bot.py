@@ -171,7 +171,7 @@ def main():
             st["cash"] -= size
             st["positions"].append({"pid": s["pid"], "entry": price, "qty": qty, "cost": size,
                                     "sl": sl, "tp": tp, "ts": now, "last": price})
-            discord(f"🟢 **BUY {s['pid']}** @ {fmt(price)} | size {money(size)} | "
+           discord(f"🟢 **BUY {s['pid']}** @ {fmt(price)} | size {size / equity * 100:.0f}% of portfolio | "
                     f"SL {fmt(sl)} ({(sl / price - 1) * 100:.1f}%) | TP {fmt(tp)} ({(tp / price - 1) * 100:+.1f}%) | "
                     f"RSI {s['rsi']:.0f}")
 
