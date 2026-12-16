@@ -1,6 +1,8 @@
 """Crypto paper-trading bot (longs + shorts). Fake money only. Runs once per call (GitHub Actions calls it on a timer)."""
-import json, os, time, urllib.request
+import json, os, re, time, urllib.request
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 # ---- settings you can change ----
 START_BALANCE = 10000.0   # fake starting cash
@@ -11,11 +13,24 @@ SL_ATR, TP_ATR = 1.5, 3.0 # stop-loss / take-profit distance in ATRs
 MIN_DOLLAR_VOL = 250_000  # skip thin coins (24h dollar volume)
 FEE = 0.002               # 0.2% fee per side, to keep results realistic
 STABLES = {"USDT", "USDC", "DAI", "PYUSD", "EURC", "GUSD", "PAX", "UST"}
+USE_NEWS_FILTER = True    # skip longs on bad news and shorts on good news
+NEWS_HOURS = 6            # only headlines from the last 6 hours count
+NEWS_FEEDS = ["https://www.coindesk.com/arc/outboundfeeds/rss/",
+              "https://cointelegraph.com/rss",
+              "https://decrypt.co/feed"]
+NAMES = {"BTC": "bitcoin", "ETH": "ethereum", "XRP": "ripple", "SOL": "solana", "DOGE": "dogecoin",
+         "ADA": "cardano", "AVAX": "avalanche", "LINK": "chainlink", "DOT": "polkadot", "LTC": "litecoin",
+         "SHIB": "shiba inu", "ZEC": "zcash", "XLM": "stellar", "HBAR": "hedera", "TRX": "tron"}
+BEAR_RE = re.compile(r"\b(hack\w*|exploit\w*|delist\w*|lawsuit|sued|sues|fraud\w*|bankrupt\w*|insolven\w*|"
+                     r"rug pull|outage|investigat\w*|crash\w*|plunge\w*|banned?|stolen|drain\w*)\b", re.I)
+BULL_RE = re.compile(r"\b(etf approv\w*|approv\w*|partnership|listing|upgrade|adoption|surge\w*|"
+                     r"rall(?:y|ies|ied)|record high|launch\w*)\b", re.I)
 # ----------------------------------
 
 API = "https://api.exchange.coinbase.com"
 WEBHOOK = os.environ.get("DISCORD_WEBHOOK", "")
 STATE = "state.json"
+SENT = []  # messages posted during this run
 
 
 def get(url):
@@ -26,6 +41,7 @@ def get(url):
 
 def discord(msg):
     print(msg)
+    SENT.append(msg)
     if not WEBHOOK:
         return
     data = json.dumps({"content": msg}).encode()
@@ -41,6 +57,49 @@ def candles(pid):
     rows = get(f"{API}/products/{pid}/candles?granularity=900")  # 15-minute candles
     rows.sort(key=lambda r: r[0])  # [time, low, high, open, close, volume]
     return rows
+
+
+def load_news():
+    """Recent headlines from free crypto RSS feeds. Failures are skipped, never fatal."""
+    items, cutoff = [], time.time() - NEWS_HOURS * 3600
+    for url in NEWS_FEEDS:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 paper-bot"})
+            root = ET.fromstring(urllib.request.urlopen(req, timeout=20).read())
+            for it in root.iter("item"):
+                title = (it.findtext("title") or "").strip()
+                try:
+                    ts = parsedate_to_datetime(it.findtext("pubDate")).timestamp()
+                except Exception:
+                    ts = time.time()
+                if title and ts >= cutoff:
+                    items.append(title)
+        except Exception as e:
+            print("news feed failed", url, e)
+    return items
+
+
+def news_flags(items, sym):
+    """Headlines that mention this coin, split into bullish and bearish."""
+    name = NAMES.get(sym)
+    sym_re = re.compile(r"\b" + re.escape(sym) + r"\b")  # symbol must be uppercase
+    bull, bear = [], []
+    for t in items:
+        if not (sym_re.search(t) or (name and name in t.lower())):
+            continue
+        if BEAR_RE.search(t):
+            bear.append(t)
+        if BULL_RE.search(t):
+            bull.append(t)
+    return bull, bear
+
+
+def fear_greed():
+    try:
+        d = get("https://api.alternative.me/fng/")["data"][0]
+        return f"{d['value']} ({d['value_classification']})"
+    except Exception:
+        return "n/a"
 
 
 def ema(vals, n):
@@ -170,7 +229,10 @@ def main():
 
     # 2) scan every online USD pair for new entries
     equity = st["cash"] + sum(pos_value(p, p.get("last", p["entry"])) for p in st["positions"])
-    if len(st["positions"]) < MAX_OPEN:
+    scanned, skipped, news = 0, [], []
+    room = len(st["positions"]) < MAX_OPEN
+    if room:
+        news = load_news()
         held = {p["pid"] for p in st["positions"]}
         found = []
         for prod in get(f"{API}/products"):
@@ -178,6 +240,7 @@ def main():
                 continue
             if prod.get("trading_disabled") or prod.get("base_currency") in STABLES or prod["id"] in held:
                 continue
+            scanned += 1
             try:
                 s = signal(candles(prod["id"]))
             except Exception:
@@ -194,6 +257,13 @@ def main():
             if size < 10:
                 break
             price, side = s["price"], s["side"]
+            base = s["pid"].split("-")[0]
+            bull, bear = news_flags(news, base)
+            if USE_NEWS_FILTER and ((side == "long" and bear) or (side == "short" and bull)):
+                why = bear[0] if side == "long" else bull[0]
+                skipped.append(f"{side.upper()} {s['pid']} ({'bearish' if side == 'long' else 'bullish'} news: {why[:80]})")
+                continue
+            note = (bear + bull)[0][:90] if (bear or bull) else "none"
             if side == "long":
                 qty = size * (1 - FEE) / price
                 sl, tp = price - SL_ATR * s["atr"], price + TP_ATR * s["atr"]
@@ -206,7 +276,7 @@ def main():
             label = "🟢 **BUY" if side == "long" else "🔴 **SHORT"
             discord(f"{label} {s['pid']}** @ {fmt(price)} | size {size / equity * 100:.0f}% of portfolio | "
                     f"SL {fmt(sl)} ({(sl / price - 1) * 100:+.1f}%) | TP {fmt(tp)} ({(tp / price - 1) * 100:+.1f}%) | "
-                    f"RSI {s['rsi']:.0f}")
+                    f"RSI {s['rsi']:.0f} | News: {note}")
 
     # 3) record equity, daily summary, dashboard
     equity = st["cash"] + sum(pos_value(p, p.get("last", p["entry"])) for p in st["positions"])
@@ -217,6 +287,16 @@ def main():
         wins = sum(1 for c in st["closed"] if c["pnl"] > 0)
         discord(f"📊 **Daily summary** | equity {money(equity)} ({(equity / st['start'] - 1) * 100:+.2f}%) | "
                 f"open {len(st['positions'])} | closed {len(st['closed'])} (wins {wins})")
+    if not SENT:
+        if room:
+            line = f"⏸ **No trade** | scanned {scanned} coins | {len(news)} headlines checked"
+        else:
+            line = f"⏸ **No trade** | max trades open ({MAX_OPEN}), scan skipped"
+        line += (f" | open {len(st['positions'])}/{MAX_OPEN} | equity {money(equity)} "
+                 f"({(equity / st['start'] - 1) * 100:+.2f}%) | Fear & Greed {fear_greed()}")
+        if skipped:
+            line += "\nSkipped because of news: " + "; ".join(skipped[:3])
+        discord(line)
     json.dump(st, open(STATE, "w"), indent=1)
     write_dashboard(st, equity)
 
