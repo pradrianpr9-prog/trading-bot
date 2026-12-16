@@ -1,7 +1,7 @@
 name: paper-bot
 on:
   schedule:
-    - cron: "0 * * * *"   # every hour
+    - cron: "*/15 * * * *"   # every hour
   workflow_dispatch:       # lets you press "Run workflow" manually
 permissions:
   contents: write
