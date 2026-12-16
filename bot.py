@@ -1,11 +1,12 @@
-"""Crypto paper-trading bot. Fake money only. Runs once per call (GitHub Actions calls it hourly)."""
+"""Crypto paper-trading bot (longs + shorts). Fake money only. Runs once per call (GitHub Actions calls it on a timer)."""
 import json, os, time, urllib.request
 from datetime import datetime, timezone
 
 # ---- settings you can change ----
 START_BALANCE = 10000.0   # fake starting cash
 POSITION_PCT = 0.10       # each trade uses 10% of total equity
-MAX_OPEN = 5              # max trades open at once
+MAX_OPEN = 5              # max trades open at once (longs + shorts combined)
+ALLOW_SHORTS = True       # set to False to go back to longs only
 SL_ATR, TP_ATR = 1.5, 3.0 # stop-loss / take-profit distance in ATRs
 MIN_DOLLAR_VOL = 250_000  # skip thin coins (24h dollar volume)
 FEE = 0.002               # 0.2% fee per side, to keep results realistic
@@ -72,7 +73,8 @@ def atr(rows, n=14):
 
 
 def signal(rows):
-    """Trend breakout: EMA20 > EMA50, price breaks the prior 20-candle high, RSI 50-72."""
+    """Long: EMA20 > EMA50, price breaks prior 20-candle high, RSI 50-72.
+    Short: EMA20 < EMA50, price breaks prior 20-candle low, RSI 28-50."""
     closed = rows[:-1]  # drop the still-forming candle
     if len(closed) < 60:
         return None
@@ -81,12 +83,28 @@ def signal(rows):
     dollar_vol = sum(r[5] * r[4] for r in closed[-96:])
     if dollar_vol < MIN_DOLLAR_VOL:
         return None
-    if ema(closes, 20)[-1] > ema(closes, 50)[-1]:
-        prior_high = max(r[2] for r in closed[-21:-1])
-        r_ = rsi(closes)
-        if price > prior_high and 50 < r_ < 72:
-            return {"price": price, "atr": atr(closed), "rsi": r_, "vol": dollar_vol}
+    e20, e50 = ema(closes, 20)[-1], ema(closes, 50)[-1]
+    r_ = rsi(closes)
+    hi = max(r[2] for r in closed[-21:-1])
+    lo = min(r[1] for r in closed[-21:-1])
+    base = {"price": price, "atr": atr(closed), "rsi": r_, "vol": dollar_vol}
+    if e20 > e50 and price > hi and 50 < r_ < 72:
+        return {**base, "side": "long"}
+    if ALLOW_SHORTS and e20 < e50 and price < lo and 28 < r_ < 50:
+        return {**base, "side": "short"}
     return None
+
+
+def pos_value(p, price):
+    if p.get("side", "long") == "short":
+        return p["cost"] + p["qty"] * (p["entry"] - price)
+    return p["qty"] * price
+
+
+def pos_pct(p, price):
+    if p.get("side", "long") == "short":
+        return (1 - price / p["entry"]) * 100
+    return (price / p["entry"] - 1) * 100
 
 
 def load():
@@ -110,6 +128,7 @@ def main():
     # 1) check open trades for stop-loss / take-profit hits
     still = []
     for p in st["positions"]:
+        side = p.get("side", "long")
         try:
             rows = candles(p["pid"])
         except Exception as e:
@@ -120,20 +139,29 @@ def main():
         for r in rows:
             if r[0] < p["ts"]:
                 continue
-            if r[1] <= p["sl"]:
-                hit = ("Stop-loss", p["sl"]); break
-            if r[2] >= p["tp"]:
-                hit = ("Take-profit", p["tp"]); break
+            if side == "long":
+                if r[1] <= p["sl"]:
+                    hit = ("Stop-loss", p["sl"]); break
+                if r[2] >= p["tp"]:
+                    hit = ("Take-profit", p["tp"]); break
+            else:
+                if r[2] >= p["sl"]:
+                    hit = ("Stop-loss", p["sl"]); break
+                if r[1] <= p["tp"]:
+                    hit = ("Take-profit", p["tp"]); break
         p["last"] = rows[-1][4]
         if hit:
             why, px = hit
-            proceeds = p["qty"] * px * (1 - FEE)
+            if side == "short":
+                proceeds = p["cost"] + p["qty"] * (p["entry"] - px) - p["qty"] * px * FEE - p["cost"] * FEE
+            else:
+                proceeds = p["qty"] * px * (1 - FEE)
             pnl = proceeds - p["cost"]
             st["cash"] += proceeds
-            st["closed"].append({"pid": p["pid"], "entry": p["entry"], "exit": px, "pnl": pnl,
-                                 "pct": pnl / p["cost"] * 100, "ts": now, "why": why})
+            st["closed"].append({"pid": p["pid"], "side": side, "entry": p["entry"], "exit": px,
+                                 "pnl": pnl, "pct": pnl / p["cost"] * 100, "ts": now, "why": why})
             icon = "✅" if pnl >= 0 else "❌"
-            discord(f"{icon} **CLOSED {p['pid']}** ({why}) exit {fmt(px)} | "
+            discord(f"{icon} **CLOSED {side.upper()} {p['pid']}** ({why}) exit {fmt(px)} | "
                     f"{pnl / p['cost'] * 100:+.2f}% ({money(pnl)})")
         else:
             still.append(p)
@@ -141,7 +169,7 @@ def main():
     st["positions"] = still
 
     # 2) scan every online USD pair for new entries
-    equity = st["cash"] + sum(p["qty"] * p.get("last", p["entry"]) for p in st["positions"])
+    equity = st["cash"] + sum(pos_value(p, p.get("last", p["entry"])) for p in st["positions"])
     if len(st["positions"]) < MAX_OPEN:
         held = {p["pid"] for p in st["positions"]}
         found = []
@@ -165,21 +193,27 @@ def main():
             size = min(equity * POSITION_PCT, st["cash"])
             if size < 10:
                 break
-            price = s["price"]
-            qty = size * (1 - FEE) / price
-            sl, tp = price - SL_ATR * s["atr"], price + TP_ATR * s["atr"]
+            price, side = s["price"], s["side"]
+            if side == "long":
+                qty = size * (1 - FEE) / price
+                sl, tp = price - SL_ATR * s["atr"], price + TP_ATR * s["atr"]
+            else:
+                qty = size / price
+                sl, tp = price + SL_ATR * s["atr"], price - TP_ATR * s["atr"]
             st["cash"] -= size
-            st["positions"].append({"pid": s["pid"], "entry": price, "qty": qty, "cost": size,
+            st["positions"].append({"pid": s["pid"], "side": side, "entry": price, "qty": qty, "cost": size,
                                     "sl": sl, "tp": tp, "ts": now, "last": price})
-           discord(f"🟢 **BUY {s['pid']}** @ {fmt(price)} | size {size / equity * 100:.0f}% of portfolio | "
-                    f"SL {fmt(sl)} ({(sl / price - 1) * 100:.1f}%) | TP {fmt(tp)} ({(tp / price - 1) * 100:+.1f}%) | "
+            label = "🟢 **BUY" if side == "long" else "🔴 **SHORT"
+            discord(f"{label} {s['pid']}** @ {fmt(price)} | size {size / equity * 100:.0f}% of portfolio | "
+                    f"SL {fmt(sl)} ({(sl / price - 1) * 100:+.1f}%) | TP {fmt(tp)} ({(tp / price - 1) * 100:+.1f}%) | "
                     f"RSI {s['rsi']:.0f}")
 
     # 3) record equity, daily summary, dashboard
-    equity = st["cash"] + sum(p["qty"] * p.get("last", p["entry"]) for p in st["positions"])
+    equity = st["cash"] + sum(pos_value(p, p.get("last", p["entry"])) for p in st["positions"])
     st["history"].append([now, equity])
     st["history"] = st["history"][-2000:]
-    if datetime.now(timezone.utc).hour == 0:
+    t = datetime.now(timezone.utc)
+    if t.hour == 0 and t.minute < 15:
         wins = sum(1 for c in st["closed"] if c["pnl"] > 0)
         discord(f"📊 **Daily summary** | equity {money(equity)} ({(equity / st['start'] - 1) * 100:+.2f}%) | "
                 f"open {len(st['positions'])} | closed {len(st['closed'])} (wins {wins})")
@@ -191,11 +225,12 @@ def write_dashboard(st, equity):
     os.makedirs("docs", exist_ok=True)
     wins = sum(1 for c in st["closed"] if c["pnl"] > 0)
     rate = f"{wins / len(st['closed']) * 100:.0f}%" if st["closed"] else "n/a"
-    pos = "".join(f"<tr><td>{p['pid']}</td><td>{fmt(p['entry'])}</td><td>{fmt(p.get('last', p['entry']))}</td>"
-                  f"<td>{fmt(p['sl'])}</td><td>{fmt(p['tp'])}</td>"
-                  f"<td>{(p.get('last', p['entry']) / p['entry'] - 1) * 100:+.2f}%</td></tr>" for p in st["positions"])
-    cl = "".join(f"<tr><td>{c['pid']}</td><td>{fmt(c['entry'])}</td><td>{fmt(c['exit'])}</td>"
-                 f"<td>{c['pct']:+.2f}%</td><td>{c['why']}</td></tr>" for c in reversed(st["closed"][-25:]))
+    pos = "".join(f"<tr><td>{p['pid']}</td><td>{p.get('side', 'long')}</td><td>{fmt(p['entry'])}</td>"
+                  f"<td>{fmt(p.get('last', p['entry']))}</td><td>{fmt(p['sl'])}</td><td>{fmt(p['tp'])}</td>"
+                  f"<td>{pos_pct(p, p.get('last', p['entry'])):+.2f}%</td></tr>" for p in st["positions"])
+    cl = "".join(f"<tr><td>{c['pid']}</td><td>{c.get('side', 'long')}</td><td>{fmt(c['entry'])}</td>"
+                 f"<td>{fmt(c['exit'])}</td><td>{c['pct']:+.2f}%</td><td>{c['why']}</td></tr>"
+                 for c in reversed(st["closed"][-25:]))
     updated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     html = f"""<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Paper Bot</title>
@@ -206,8 +241,8 @@ body{{background:var(--bg);color:var(--fg);font-family:system-ui,sans-serif;marg
 <h1>Paper trading bot</h1><p class="mut">Fake money. Updated {updated}</p>
 <h2>{money(equity)} <small class="mut">({(equity / st['start'] - 1) * 100:+.2f}% since start)</small></h2>
 <p>Cash {money(st['cash'])} · Open {len(st['positions'])} · Closed {len(st['closed'])} · Win rate {rate}</p>
-<h3>Open trades</h3><div class="box"><table><tr><th>Coin</th><th>Entry</th><th>Now</th><th>SL</th><th>TP</th><th>P/L</th></tr>{pos}</table></div>
-<h3>Recent closed</h3><div class="box"><table><tr><th>Coin</th><th>Entry</th><th>Exit</th><th>Result</th><th>Why</th></tr>{cl}</table></div>"""
+<h3>Open trades</h3><div class="box"><table><tr><th>Coin</th><th>Side</th><th>Entry</th><th>Now</th><th>SL</th><th>TP</th><th>P/L</th></tr>{pos}</table></div>
+<h3>Recent closed</h3><div class="box"><table><tr><th>Coin</th><th>Side</th><th>Entry</th><th>Exit</th><th>Result</th><th>Why</th></tr>{cl}</table></div>"""
     open("docs/index.html", "w").write(html)
 
 
