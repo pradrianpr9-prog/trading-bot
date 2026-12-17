@@ -4,6 +4,7 @@ import json, os, re, time, urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from zoneinfo import ZoneInfo
 
 # ---- settings you can change ----
 START_BALANCE = 10000.0   # fake starting cash
@@ -16,6 +17,9 @@ FEE = 0.002               # 0.2% fee per side, to keep results realistic
 STABLES = {"USDT", "USDC", "DAI", "PYUSD", "EURC", "GUSD", "PAX", "UST"}
 PING_ON_OPEN = True       # @everyone when a trade opens
 PING_ON_CLOSE = True      # @everyone when a trade closes
+PING_ON_REPORT = False    # @everyone on the morning report
+TIMEZONE = "America/New_York"  # your time zone, for the morning report
+REPORT_HOUR = 7           # morning report at 7:00 AM in that time zone
 USE_NEWS_FILTER = True    # skip longs on bad news and shorts on good news
 NEWS_HOURS = 6            # only headlines from the last 6 hours count
 NEWS_FEEDS = ["https://www.coindesk.com/arc/outboundfeeds/rss/",
@@ -174,6 +178,42 @@ def success_rate(st):
     return f"Success rate: {w / n * 100:.0f}% ({w} wins / {n} closed trades)"
 
 
+def fear_greed():
+    try:
+        d = get("https://api.alternative.me/fng/")["data"][0]
+        return int(d["value"]), d["value_classification"]
+    except Exception:
+        return None, ""
+
+
+def morning_report(st, equity):
+    closed = st["closed"]
+    n = len(closed)
+    wins = sum(1 for c in closed if c["pnl"] > 0)
+    if n:
+        record = f"Win {wins / n * 100:.0f}% | Loss {(n - wins) / n * 100:.0f}% ({n} closed trades)"
+    else:
+        record = "Win n/a | Loss n/a (no closed trades yet)"
+    now = time.time()
+    older = [eq for ts, eq in st["history"] if now - 86400 <= ts <= now - 1800]
+    day = f"{(equity / older[0] - 1) * 100:+.2f}%" if older else "n/a"
+    fg, label = fear_greed()
+    open_n = len(st["positions"])
+    if open_n >= MAX_OPEN:
+        goal = f"let the {open_n} open trades play out to their take-profit or stop-loss, no new entries until a slot frees up."
+    elif n >= 10 and wins / n < 0.5:
+        goal = "bring the win rate back above 50%."
+    elif fg is not None and fg <= 25:
+        goal = f"the market is in {label.lower()}, so expect more shorts than longs."
+    elif fg is not None and fg >= 75:
+        goal = f"the market is in {label.lower()}, so expect longs, with a higher risk of sharp reversals."
+    else:
+        goal = "catch clean breakout setups and finish the day up."
+    return (f"☀️ **Morning report**\n{record}\n"
+            f"Last 24h: {day} | Since start: {(equity / st['start'] - 1) * 100:+.2f}%\n"
+            f"Goal for today: {goal}")
+
+
 def load():
     if os.path.exists(STATE):
         return json.load(open(STATE))
@@ -288,10 +328,12 @@ def main():
     equity = st["cash"] + sum(pos_value(p, p.get("last", p["entry"])) for p in st["positions"])
     st["history"].append([now, equity])
     st["history"] = st["history"][-2000:]
-    t = datetime.now(timezone.utc)
-    if t.hour == 0 and t.minute < 15:
-        discord(f"📊 **Daily summary** | equity {money(equity)} ({(equity / st['start'] - 1) * 100:+.2f}%) | "
-                f"open {len(st['positions'])} | {success_rate(st)}")
+    try:
+        local = datetime.now(ZoneInfo(TIMEZONE))
+    except Exception:
+        local = datetime.now(timezone.utc)
+    if local.hour == REPORT_HOUR and local.minute < 15:
+        discord(morning_report(st, equity), ping=PING_ON_REPORT)
     if not SENT:
         print("skipped because of news:", skipped)
         discord("⏸ No trade, no setup right now.")
