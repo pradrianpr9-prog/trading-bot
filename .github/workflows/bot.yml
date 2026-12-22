@@ -23,6 +23,6 @@ jobs:
         run: |
           git config user.name "paper-bot"
           git config user.email "bot@users.noreply.github.com"
-          git add state.json docs/index.html
+                    git add state.json docs
           git commit -m "update" || echo "nothing to commit"
                    git push || (git pull --rebase -X theirs origin main && git push)
