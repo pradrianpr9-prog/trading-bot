@@ -547,6 +547,7 @@ def main():
     json.dump(st, open(STATE, "w"), indent=1)
     write_dashboard(st, equity)
     write_stats_json(st, equity, now)
+    write_site_json(st, equity, now)
 
 
 def write_stats_json(st, equity, now):
@@ -571,6 +572,26 @@ def write_stats_json(st, equity, now):
            "parts": parts, "weights": s.get("weights"), "provisional": s["n"] < 50,
            "stats": {k: v for k, v in s.items() if k not in ("parts", "weights", "score")}}
     json.dump(out, open("docs/stats.json", "w"))
+
+
+def write_site_json(st, equity, now):
+    """Portfolio candles (hourly and daily) and recent trades, for the website."""
+    def build(size):
+        out = {}
+        for ts, v in st["history"]:
+            k = ts - ts % size
+            if k not in out:
+                out[k] = [k, v, v, v, v]  # [time, open, high, low, close]
+            else:
+                c = out[k]
+                c[2] = max(c[2], v)
+                c[3] = min(c[3], v)
+                c[4] = v
+        return [[c[0]] + [round(x, 2) for x in c[1:]] for c in out.values()]
+    trades = [{"no": c.get("no"), "pid": c["pid"], "side": c.get("side", "long"), "pct": round(c["pct"], 2),
+               "why": c["why"], "closed": c["ts"], "opened": c.get("opened")} for c in st["closed"][-100:]]
+    json.dump({"updated": now, "hourly": build(3600)[-168:], "daily": build(86400)[-60:], "trades": trades},
+              open("docs/candles.json", "w"))
 
 
 def equity_svg(history):
