@@ -15,6 +15,10 @@ SL_ATR, TP_ATR = 1.5, 3.0 # stop-loss / take-profit distance in ATRs
 MIN_DOLLAR_VOL = 250_000  # skip thin coins (24h dollar volume)
 FEE = 0.002               # 0.2% fee per side, to keep results realistic
 STABLES = {"USDT", "USDC", "DAI", "PYUSD", "EURC", "GUSD", "PAX", "UST"}
+ONLY_INVO_COINS = True    # only trade coins that Invo offers (list below)
+INVO_COINS = {"BTC", "ETH", "SOL", "XRP", "AAVE", "ADA", "APT", "AVAX", "BCH", "CRV", "DOGE", "ENA", "HYPE",
+              "BONK", "PEPE", "LINK", "LTC", "NEAR", "PUMP", "SUI", "TRUMP", "UNI", "WLD", "ZEC", "ARB", "BNB",
+              "DOT", "JUP", "SHIB", "ONDO", "PAXG", "TRX"}
 PING_ON_OPEN = True       # @everyone when a trade opens
 PING_ON_CLOSE = True      # @everyone when a trade closes
 PING_ON_REPORT = False    # @everyone on the morning / weekly report
@@ -489,6 +493,8 @@ def main():
             if prod.get("quote_currency") != "USD" or prod.get("status") != "online":
                 continue
             if prod.get("trading_disabled") or prod.get("base_currency") in STABLES or prod["id"] in held:
+                continue
+            if ONLY_INVO_COINS and prod.get("base_currency") not in INVO_COINS:
                 continue
             if on_cooldown(st, prod["id"], now):
                 continue
